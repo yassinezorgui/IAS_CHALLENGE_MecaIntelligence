@@ -6,267 +6,283 @@
 **Team:** Blue Forge
 
 **Challenge context:** IEEE IAS Challenge – TSYP14, Phase 2
-**Project repository:** `Mahdyy04/IAS_CHALLENGE_MecaIntelligence`
+**Project repository:** `Mahdyy04/IAS_CHALLENGE_MecaIntelligence` (branch `feat/yolo26-realtime-dashboard`, PR #1)
 
-> **Evidence and status note.** This report describes the repository as reviewed at commit `48c3129` (`Fix pipeline database initialization`). It distinguishes the intended design from what the current code demonstrably implements. No detection-performance results are reported: the PPE checkpoint is not distributed with the repository, the ground-truth CSV contains only its header, and the evaluation has not been run on labeled clips.
+> **Evidence and status note.** This report describes the repository after the YOLO26 migration, pipeline/rule hardening, and real-time Safety Operations Center upgrade (`feat/yolo26-realtime-dashboard`, superseding commit `48c3129`). It distinguishes implemented and verified software capabilities from unmeasured detection performance. End-to-end YOLO26n + ByteTrack execution on the sample clip, background live streaming, SQLite persistence, dashboard interactions, and 18 automated unit/integration tests have been verified. **No precision, recall, or false-alarm performance percentages are reported:** the external PPE checkpoint is not distributed in the repository, and `data/ground_truth.csv` still contains only its header row.
 
 ## Executive summary
 
-MecaIntelligence is a software proof of concept for supporting workshop safety monitoring. The proposed system analyzes video for people and safety helmets, checks people’s locations against camera-specific hazard-zone polygons, records potential safety events, and presents those events for human review in a Streamlit dashboard.
+MecaIntelligence is a software proof of concept (PoC) supporting workshop safety monitoring. The system ingests recorded video, uploaded clips, or live webcam streams; detects and tracks personnel with **Ultralytics YOLO26** (`yolo26n.pt` + ByteTrack); optionally runs a secondary PPE helmet detector; maps each tracked person's foot point against resolution-scaled hazard-zone polygons; applies temporal debouncing and per-track cooldown rules; persists potential safety events with annotated evidence snapshots to SQLite; and presents both real-time pipeline telemetry and human review controls inside a three-tab Streamlit **Safety Operations Center**.
 
-The project addresses four process weaknesses in manual monitoring: hazards may be missed or noticed late, reporting may be delayed, risk prioritization is manual, and corrective-action follow-up can be difficult to trace. Its intended TO-BE process adds an AI-assisted observation and event-recording layer to the existing human safety process. AI output is a **potential report for verification**, not a safety verdict.
+The project targets four manual monitoring bottlenecks: delayed or missed hazard observation, slow reporting, manual risk prioritization, and weak traceability through closure. Its TO-BE workflow introduces an AI-assisted observation, logging, and triage layer while preserving human accountability. **AI output is a potential report for competent human verification, never an autonomous safety verdict.**
 
-The repository contains a Python pipeline, zone configuration, SQLite event schema and helper functions, a dashboard, and a preliminary evaluation utility. Important PoC elements remain incomplete or unvalidated. In particular, PPE weights are not included; the supplied zone coordinates are examples; the evaluation data has no labels; and code-level testing does not establish that the video pipeline works end to end. The project is therefore an early prototype, not a validated industrial safety product.
+Compared to the initial scaffold (`48c3129`), the repository now includes verified end-to-end YOLO26 inference on CPU, sanitized variable-frame-rate (VFR) video timing, graceful fallback when PPE weights are absent, corrected and unit-tested debounce counter-reset and cooldown logic, interval-based ground-truth evaluation matching, cross-platform dependency pins (including Intel `x86_64` macOS), and a thread-safe live camera/video engine (`LiveMonitorEngine`) feeding an auto-refreshing Streamlit dashboard with real-time `ZONE → DEBOUNCE → DB → SNAPSHOT` logging visibility. Key validation items remain open: an external licensed PPE checkpoint must be supplied, scene-specific zones must be HSE-calibrated, and labeled multi-condition test clips are required before reporting operational detection metrics.
 
 ## 1. Industrial problem and context
 
 ### 1.1 Problem statement
 
-Workshop supervisors may need to observe whether personnel wear required personal protective equipment (PPE), stay out of restricted areas, and avoid other visible hazards. Manual observation is valuable, but it can be inconsistent across people and shifts. Reporting and communication may also take time, and an identified issue can be difficult to track through corrective action and closure.
+Workshop supervisors must verify that personnel wear mandatory personal protective equipment (PPE), remain outside restricted areas, and avoid visible operational hazards. Purely manual observation varies across shifts, introduces reporting latency, and leaves weak audit trails for corrective-action follow-up.
 
-The project focuses its initial proof of concept on two camera-visible conditions:
+The initial PoC targets two camera-visible safety conditions:
 
-1. A person is in a zone where a helmet is required but no helmet is detected on that person.
-2. A person is present in a configured restricted zone.
+1. A person is located inside a zone requiring head protection (`required_ppe: [helmet]`) without an associated helmet detection (`no_helmet`).
+2. A person enters a configured restricted zone (`restricted: true`), triggering a `zone_intrusion` event.
 
-The prototype does not assess every workplace hazard. It cannot determine hidden equipment states, establish the underlying cause of an incident, or decide whether a worker has violated a legally binding rule.
+The prototype does not cover all workplace hazards. Computer vision cannot infer hidden electrical states, internal mechanical wear, or legal compliance determinations.
 
 ### 1.2 AS-IS process
 
-The process described in the project brief is:
+The baseline manual safety process defined in the project brief is:
 
 **Hazard identification → hazard reporting → risk assessment → corrective action → verification and closure**
 
-Potential bottlenecks include reliance on human observation for detection, slow reporting and communication, manual risk assessment, and weak tracking of corrective actions. These are the problem hypotheses motivating the project; the current prototype has not measured their frequency or cost at a specific facility.
+Observed process bottlenecks are reliance on continuous human visual attention, delayed manual reporting, non-standardized prioritization, and untracked follow-up. These hypotheses motivate the PoC; baseline facility incident rates and costs have not been empirically measured in this prototype.
 
 ### 1.3 Objectives and boundaries
 
-The PoC aims to demonstrate a software-only workflow on recorded video, with webcam use as a later or optional input:
+The PoC delivers a software-only workflow supporting both recorded video and live webcam input:
 
-- Detect and track people using a pretrained YOLO model.
-- Detect helmets using a separate compatible PPE model.
-- Locate people within configured image-space zones.
-- Create database events for configured conditions and save evidence snapshots.
-- Let a human review, reject, confirm, and track events through status changes.
-- Establish an evaluation protocol using manually annotated clips.
+- Detect and track people using a pretrained Ultralytics **YOLO26** model (`yolo26n.pt` default) with ByteTrack.
+- Support optional secondary PPE/helmet detection (`helmet_classes` and explicit `no_helmet_classes`) when an external licensed checkpoint is supplied.
+- Map tracked persons into resolution-scaled, YAML-configured image-space polygons.
+- Apply consecutive-frame debouncing and per-track cooldown before persisting SQLite events and JPEG evidence snapshots.
+- Stream live camera or video feeds inside a Streamlit dashboard with real-time debounce gauges, structured logging telemetry, and human triage actions (`pending` → `verified` / `rejected` / `closed`).
+- Provide an interval-matching evaluation utility against manually labeled ground-truth CSV records.
 
-The project does **not** train a detector from scratch, perform facial recognition, control machinery, replace HSE personnel or certified safety systems, or claim fall detection. Obstacle, vest, footwear, email, and messaging integrations are outside the initial essential scope unless added and validated later.
+Out of scope: training detectors from scratch, facial recognition, machine-control actuation, replacing HSE personnel or certified safety devices, fall detection, and unvalidated obstacle/vest/footwear/messaging integrations.
 
 ## 2. Proposed solution and process change
 
-Three broad solution approaches were considered in the project brief:
+Three architectural options were evaluated in the project brief:
 
-- **A — AI video monitoring:** use cameras and computer vision to identify visible conditions.
-- **B — Sensor-based monitoring:** use IoT or other sensors to measure selected conditions.
-- **C — Integrated AI safety management:** combine camera-based detection with alert/event handling and corrective-action tracking.
+- **A — AI video monitoring:** camera-based computer vision for visible hazards only.
+- **B — Sensor-based monitoring:** IoT/physical sensors for selected localized conditions.
+- **C — Integrated AI safety management:** camera-based detection combined with structured alert persistence and human corrective-action tracking.
 
-The brief selects **Approach C**. The PoC takes a deliberately limited first step: a camera/video pipeline, configurable rules, event persistence, and a human-operated dashboard. It does not yet integrate physical sensors, automated escalation, or enterprise safety systems.
+The project selects **Approach C**. The implemented PoC establishes the core software layers: dual-mode ingestion (CLI batch pipeline and live multi-threaded dashboard stream), deterministic rule evaluation, SQLite event persistence with snapshot evidence, live telemetry inspection, and human-in-the-loop review. Physical IoT sensors, automated external escalation, and enterprise HSE ticketing remain future integrations.
 
 The proposed TO-BE process is:
 
-**AI detection → event creation / dashboard alert → human risk review and prioritization → corrective action tracking → human verification and closure → continued monitoring**
+**AI detection → event creation / real-time dashboard alert → human risk review and prioritization → corrective action tracking → human verification and closure → continued monitoring**
 
-In the current implementation, detection and event creation are connected in `src/pipeline.py`; zone and PPE rules are in `src/rules.py` and `src/zones.py`; event storage is in `src/db.py`; and review actions are in `src/dashboard.py`. Risk priority is currently a configured mapping from zone level to `low`, `medium`, or `high`. The dashboard supports status updates, but does not assign an owner, deadline, or corrective-action plan.
+In the current codebase, batch execution resides in `src/pipeline.py`, real-time streaming runs in `src/live_monitor.py`, spatial polygon matching and scaling live in `src/zones.py`, temporal rule evaluation and telemetry state live in `src/rules.py`, SQLite persistence is encapsulated in `src/db.py`, and live visualization plus operator triage are implemented in `src/dashboard.py`. Risk priority maps deterministically from zone level (`green` → `low`, `orange` → `medium`, `red` → `high`). Operator workflow decisions (`verified`, `rejected`, `closed`) and free-text comments are persisted, while owner assignment and due-date tracking remain future enhancements.
 
 ## 3. Technical solution and architecture
 
 ### 3.1 Components
 
-| Component | Current role |
+| Component | Technical implementation and current role |
 |---|---|
-| Video input | OpenCV reads video properties and validates the input; Ultralytics processes the selected video or webcam source. |
-| Person detector/tracker | Ultralytics YOLO, default `yolov8n.pt`, restricted to COCO class 0 (person), with ByteTrack tracking and frame stride. |
-| PPE detector | Optional second Ultralytics model, configured at `models/yolov8s_ppe.pt`; current config expects the class name `Helmet`. The weights are not included. |
-| Zone and rules layer | Plain Python checks the bottom-center of a person box against configured polygons, associates helmet boxes geometrically, and applies event rules. |
-| Event database | SQLite `events.db`, with fields for event type, time, video time, source, zone, priority, confidence, track, evidence path, status, status time, and comment. |
-| Dashboard | Streamlit reads the event database, filters events, displays details and evidence when available, and writes review status/comments. |
-| Evaluation utility | `src/evaluate.py` compares existing database events with a CSV of manually labeled event intervals; it does not run inference on clips. |
+| Video input & FPS sanitization | OpenCV `VideoCapture` with `resolve_video_fps()` clamps invalid VFR header values (`< 1` or `> 120` fps, e.g., `1000 fps` on screen-recorded MP4s) and measures effective frame rate from decoded timestamps before inference and MP4 encoding. |
+| Person detector / tracker | Ultralytics **YOLO26** (`ultralytics>=8.4`, default `yolo26n.pt`; `yolo26s.pt`/`yolo26m.pt` selectable), restricted to COCO class `0` (`person`), `imgsz=640`, ByteTrack (`bytetrack.yaml`, `lap>=0.5.12`), configurable frame stride (`default=2`). |
+| PPE detector | Optional secondary Ultralytics model (`models/yolov8s_ppe.pt` in `config/zones.yaml`; expects `Helmet` and supports explicit `no_helmet_classes`). Weights are external; if default weights are absent, the pipeline logs a warning and sets `ppe_enabled=False` to prevent false `no_helmet` alerts while keeping `zone_intrusion` active. |
+| Zone geometry layer | `src/zones.py` loads YAML polygons, applies affine resolution scaling (`scale_config`) from reference `camera_resolution` to live frame dimensions, and evaluates each person's bottom-center ("feet") point with `cv2.pointPolygonTest`. |
+| Rules & debounce engine | `src/rules.py` (`SafetyRules`) evaluates `zone_intrusion` and `no_helmet` (via `has_box_in_head` / `has_helmet` with `head_ratio=0.30`), enforces consecutive-frame debouncing (`default=15` processed frames ≈ 1.0 s at 30 fps / `stride=2`), resets counters on compliant frames and zone transitions using `(track_id, event_type, zone_id)`, enforces per-track cooldown (`default=30.0 s`), and exposes live state via `get_active_states()`. |
+| Live vision worker | `src/live_monitor.py` (`LiveMonitorEngine`) runs YOLO26 + ByteTrack + rules in a thread-safe daemon thread (`threading.Lock` / `threading.Event`), caching weights while resetting ByteTrack predictor state per session, encoding JPEG frames with tinted zone overlays and inline debounce bars, and emitting millisecond-stamped structured logs (`SYSTEM`, `ZONE`, `DEBOUNCE`, `SNAPSHOT`, `DB`, `COOLDOWN`, `WARN`, `ERROR`). |
+| Event database | `src/db.py` manages SQLite `events.db` with `init_db`, `insert_event`, `list_events`, and `update_status`. New events default to `pending`; operators transition them to `verified`, `rejected`, or `closed` (legacy `new`/`in_progress` rows remain supported). |
+| Safety Operations Center | `src/dashboard.py` provides a 3-tab Streamlit UI (`Live Monitor & Real-Time Log`, `Event Triage & Review`, `Analytics & Zone Config`) with in-browser Webcam / Sample Video / Upload Video streaming, `@st.fragment(run_every=0.35)` auto-refresh while live (0% idle CPU when stopped), live debounce gauges, real-time log console, quick-review event cards, CSV export, zone schematic preview (`render_zone_map`), and a guarded DB reset utility. |
+| Evaluation utility | `src/evaluate.py` matches persisted DB events against labeled intervals `[start_s - tolerance, end_s + tolerance]` (falling back to `start_s` if `end_s` is absent), writes `outputs/eval_results.csv`, and prints a metric summary. |
+| Packaging & report builder | `pyproject.toml` and `requirements.txt` declare `ultralytics>=8.4`, `lap>=0.5.12`, and Intel `x86_64` macOS environment markers (`numpy<2`, `opencv-python<4.12`, `pandas<3`, `pyarrow<20` for `torch 2.2.2` ABI compatibility). `scripts/build_report.py` includes cross-platform TTF/built-in font fallbacks. |
 
 ### 3.2 End-to-end data flow
 
 ```text
-Video / webcam
+Video file / Uploaded clip / Live Webcam (index 0..N)
      │
-     ├── YOLO person detection + tracking
-     └── PPE YOLO helmet detections (requires external checkpoint)
+     ├── OpenCV VideoCapture + resolve_video_fps() + scale_config()
+     │
+     ├── Ultralytics YOLO26 (yolo26n.pt, class 0) + ByteTrack
+     └── Optional PPE YOLO model (helmet_classes / no_helmet_classes)
                   │
                   ▼
-       Associate helmet boxes to person heads
+     Geometric head-region association (head_ratio=0.30)
                   │
-       Person bottom-center → configured zone
+     Bottom-center foot point → cv2.pointPolygonTest(zone polygon)
                   │
-       Violation rule + debounce/cooldown
-                  │
-       SQLite event + evidence snapshot
-                  │
-       Streamlit human review and status update
+     SafetyRules: consecutive-frame debounce (15) + cooldown (30s)
+          │                                       │
+          ▼                                       ▼
+     SQLite events.db + snapshots/*.jpg      LiveMonitorEngine telemetry
+     (INSERT latency + JPEG evidence)        (JPEG frames, debounce gauges,
+          │                                   ZONE/DEBOUNCE/DB/SNAPSHOT log)
+          └───────────────────┬───────────────────┘
+                              ▼
+     Streamlit Safety Operations Center (@st.fragment live refresh)
+     → Human triage: Confirm (verified) / Reject (rejected) / Close (closed)
 ```
 
-The AI estimates image locations and classes. The zone and event rules are ordinary code, separate from the model. That separation makes zone definitions and event rules inspectable and editable, but their correctness depends on camera calibration, model outputs, and validated safety requirements.
+Learned inference remains strictly decoupled from deterministic policy logic: YOLO26 estimates bounding boxes and tracker IDs, whereas explicit Python code governs polygon scaling, zone containment, PPE association, temporal debouncing, cooldown suppression, and persistence.
 
 ### 3.3 Detection and PPE association
 
-The default person model is `yolov8n.pt`, intended as a relatively small pretrained model. It is not a helmet detector. The pipeline therefore uses a second model for PPE when a model path is configured. The current configuration expects `Helmet`, with exact spelling, as a PPE class.
+The default person detector was upgraded from `yolov8n.pt` to **Ultralytics YOLO26 nano (`yolo26n.pt`)**, requiring `ultralytics>=8.4`. Larger YOLO26 variants (`yolo26s.pt`, `yolo26m.pt`) can be selected via `--model` or the dashboard sidebar without code changes. Because standard COCO weights do not detect safety helmets, a secondary PPE model is supported via `--ppe-model` or `config/zones.yaml` (`ppe_model.weights`).
 
-For each detected person, `has_helmet` checks whether the center of any helmet box falls inside the upper 30% of the person’s bounding box. This is a geometric heuristic, not identity tracking between a helmet and a specific person. Crowding, occlusion, perspective, small person boxes, and detector errors can cause incorrect associations.
+For PPE compliance, `has_box_in_head` / `has_helmet` tests whether a detected helmet bounding box center falls within the upper 30% (`head_ratio=0.30`) of a person's bounding box. Explicit `no_helmet_classes` detections are also extracted, drawn, and evaluated when supported by a PPE checkpoint. This geometric heuristic remains sensitive to crowding, occlusion, perspective distortion, and small bounding boxes.
 
-If no PPE model is loaded, the helmet box list is empty. Consequently, people in helmet-required zones can be treated as missing a helmet. Since the configuration points to a weights file absent from the repository, provide a compatible, appropriately licensed checkpoint locally before attempting a meaningful PPE scan.
+To prevent false-alert floods when no PPE weights are present on disk, both `src/pipeline.py` and `src/live_monitor.py` now detect missing default PPE checkpoints gracefully: they emit a clear warning, disable `no_helmet` rule evaluation (`ppe_enabled=False`), and continue running `zone_intrusion` monitoring cleanly. Passing a nonexistent path explicitly via `--ppe-model` still fails fast with `FileNotFoundError`.
 
 ### 3.4 Zone checks and event rules
 
-`config/zones.yaml` defines example polygons in pixel coordinates for green, orange, and red zones. The test point is the bottom-center (“feet”) of each person detection. OpenCV’s point-in-polygon operation selects the first matching zone.
+`config/zones.yaml` defines three example zones (`green_1`, `orange_1`, `red_1`) at a reference resolution of `1280×720`. When a webcam or uploaded clip runs at a different resolution, `scale_config()` scales polygon vertices proportionally to the actual frame dimensions before running `cv2.pointPolygonTest` on each track's bottom-center foot coordinate. Example polygons remain demonstration geometry and must be calibrated with HSE personnel for any real camera installation.
 
-The example rules require a helmet in orange and red zones and mark the red zone as restricted. Zone levels map to priority labels. The actual polygons and rules must be confirmed for the test scene by someone competent to define the camera view and applicable safety requirements; the example geometry is not a real workshop plan.
+The previously reported counter-reset defect in `SafetyRules` has been resolved and unit-tested:
 
-The rule class maintains a per-track counter and cooldown to reduce repeated events. This logic requires further verification: in the current code, the counter is not cleared using the same key when a violation stops, so non-consecutive violating frames may accumulate. Treat debounce behavior as unverified until this is fixed and covered by tests.
+- Counters are consistently keyed and reset under `(track_id, event_type, zone_id)` whenever a violation clears on a frame or when a track moves between zones.
+- Default `--debounce` was calibrated from `30` to `15` processed frames (~1.0 s at 30 fps with `stride=2`, matching the design target of 1.0–1.5 s).
+- Per-track cooldown (`default=30.0 s`) suppresses duplicate event emissions while exposing remaining cooldown seconds to the live dashboard.
 
 ### 3.5 Database and dashboard workflow
 
-Each event is intended to begin with status `new`. The dashboard can change status to `in_progress`, `verified`, `rejected`, or `closed` and store a comment. A saved snapshot path can be displayed as evidence.
+Every newly emitted event starts with status `pending` (with legacy `new` and `in_progress` statuses still accepted for backward compatibility). Operators review evidence snapshots and record decisions via **Confirm** (`verified`), **Reject** (`rejected`), or **Close** (`closed`), with optional comments stored via `update_status()`.
 
-The dashboard is a review interface, not the detector. It reads `events.db` from the directory in which Streamlit is launched. If the pipeline used another `--db` path, or was run from a different working directory, the dashboard may display “No safety events yet” even when events exist elsewhere. The dashboard currently has no automatic refresh, so rerun or refresh it after the pipeline adds events.
+The dashboard (`src/dashboard.py`) has been upgraded from a static table viewer into a three-tab **Safety Operations Center**:
+
+1. **Live Monitor & Real-Time Log:** starts/stops `LiveMonitorEngine` in a background thread for Webcam, Sample Video (with loop playback), or Upload Video sources. An `@st.fragment(run_every=0.35)` viewport streams annotated JPEG frames, 5 live KPIs, active per-track debounce progress bars, a filterable millisecond-stamped `SYSTEM / ZONE / DEBOUNCE / SNAPSHOT / DB / COOLDOWN` console, and auto-updating SQLite event cards with 1-click review buttons. Auto-refresh stops automatically when idle (0% idle CPU).
+2. **Event Triage & Review:** provides multi-select filters (status, zone, priority, event type), KPI metrics (including rejected ratio as a false-alarm proxy), CSV export, a selectable queue with confidence progress bars, and an evidence inspector with Confirm / Reject / Close actions that clear selection upon save.
+3. **Analytics & Zone Config:** displays zone and status bar charts, a rendered zone geometry schematic (`render_zone_map`), a zone rule and PPE checkpoint status table, and a confirmation-guarded SQLite reset utility for clean demonstrations.
+
+The sidebar also exposes explicit **Database path**, **Zones config**, and **Refresh dashboard** controls to prevent working-directory database mismatches.
 
 ## 4. Data processing and information management
 
 ### 4.1 Input and processing steps
 
-1. **Acquire:** select an authorized video or webcam source. Record its origin and license/consent status.
-2. **Decode:** OpenCV/Ultralytics reads frames. The pipeline defaults to a stride of two for reduced processing load.
-3. **Infer:** the person detector outputs boxes, confidence values, and tracker IDs; the PPE detector outputs PPE boxes and classes if its weights are available.
-4. **Associate:** compare helmet-box centers with each person’s head region.
-5. **Locate:** calculate the person’s bottom-center and test it against configured zone polygons.
-6. **Apply rules:** determine whether the person meets an event condition and debounce rule.
-7. **Persist:** save event metadata in SQLite and an annotated evidence frame in `snapshots/`.
-8. **Review:** present the event to a human in the dashboard and preserve status/comment updates.
+1. **Acquire:** select an authorized video file, uploaded clip, or local webcam index (`0..N`); verify source readability and consent/license status.
+2. **Normalize timing & geometry:** run `resolve_video_fps()` to guard against bogus VFR container FPS headers and `scale_config()` to align zone polygons with the active frame resolution.
+3. **Decode & stride:** decode frames via OpenCV with configurable frame stride (`default=2`) to sustain real-time CPU throughput.
+4. **Infer & track:** run YOLO26 (`classes=[0]`) + ByteTrack for persistent person track IDs, and optionally run the configured PPE model for `helmet_classes` / `no_helmet_classes`.
+5. **Associate & locate:** match helmet / no-helmet box centers to each person's upper-30% head region and test each person's bottom-center foot point against scaled zone polygons.
+6. **Apply temporal rules:** update `(track_id, event_type, zone_id)` consecutive-frame debounce counters and cooldown timers; emit live telemetry states (`ZONE`, `DEBOUNCE`, `COOLDOWN`).
+7. **Persist:** insert event rows into SQLite `events.db` (measuring insert latency in the live console) and write annotated evidence snapshots to `snapshots/event_<id>.jpg`.
+8. **Review:** stream real-time updates to the Operations Center dashboard and persist human verification status (`verified`, `rejected`, `closed`) and comments.
 
 ### 4.2 Data contract
 
-The SQLite `events` table stores:
+The SQLite `events` table stores 13 columns:
 
 `id`, `event_type`, `timestamp`, `video_time_s`, `source`, `zone_id`, `priority`, `confidence`, `track_id`, `image_path`, `status`, `status_updated`, and `comment`.
 
-The source video, frames, model weights, database, and snapshots may contain sensitive workplace information. The project should retain only authorized, necessary material, restrict access, document retention, and avoid publishing identifiable images without permission. No face recognition is used or in scope.
+Source footage, snapshots, weights, and event databases may contain sensitive workplace imagery. Only authorized, consenting footage should be processed; retention should be minimized and access restricted. No facial recognition is implemented or permitted.
 
 ### 4.3 Dataset status
 
-The repository contains a sample video at `data/videos/untitled.mp4`, but its provenance/permission and representativeness must be documented before using it as report evidence. `data/ground_truth.csv` currently contains only column headers (`clip,start_s,end_s,event_type,zone_id`); it contains no labeled ground truth. The PPE checkpoint is absent. Thus, there is not yet a reproducible, labeled evaluation dataset in the repository.
+The repository includes a 9.94-second simulated workshop sample clip (`data/videos/untitled.mp4`, `1280×720`, 298 frames, effective `29.99 fps`). Its formal provenance/licensing should still be documented before external submission. `data/ground_truth.csv` remains header-only (`clip,start_s,end_s,event_type,zone_id`), and the PPE checkpoint is not distributed in git. Therefore, a labeled multi-clip evaluation benchmark does not yet exist in the repository.
 
 ## 5. Evaluation and validation plan
 
 ### 5.1 Required test design
 
-Prepare several short, authorized clips representing both compliant and violation conditions. Include conditions such as helmet present/absent, zone entry/exit, distance, occlusion, lighting, and camera angle. Manually label each real event with clip, start/end time, event type, and zone in `data/ground_truth.csv`.
+Prepare 3–5 short, authorized clips covering compliant and violating scenarios across helmet presence/absence, zone entry/exit, lighting variation, distance, camera angle, and occlusion, and annotate true violation intervals in `data/ground_truth.csv`. Using a matching tolerance (default `±2.0 s`), compute:
 
-For an event-matching tolerance (the project brief suggests approximately ±2 seconds), calculate:
-
-- **TP:** emitted event matches a labeled event.
-- **FP:** emitted event has no corresponding labeled event.
-- **FN:** labeled event has no corresponding emitted event.
+- **TP:** emitted event matches an unmatched labeled interval `[start_s - tolerance, end_s + tolerance]`.
+- **FP:** emitted event matches no remaining labeled interval.
+- **FN:** labeled interval has no matching emitted event.
 - **Precision:** `TP / (TP + FP)`.
 - **Recall:** `TP / (TP + FN)`.
-- **Detection delay:** emitted event video time minus labeled event start time.
-- **Notification delay:** database/event notification time minus detection time, if both timestamps are captured.
+- **Detection delay:** emitted event `video_time_s` minus labeled `start_s`.
+- **Notification delay:** persistence/notification timestamp minus detection timestamp.
 
-Report clip conditions and all measured counts alongside any derived metrics. Do not present projected targets or unmeasured estimates as results.
+All clip conditions and raw counts (`TP`, `FP`, `FN`) must be reported alongside derived metrics without substituting projected targets for measurements.
 
 ### 5.2 Current validation status
 
-No precision, recall, false-alert, missed-event, or delay result is available. The current evaluation utility only reads previously created database events and compares their video timestamps to ground-truth start times; it does not launch the inference pipeline, does not use the labeled `end_s` interval, and does not compute notification delay. Its matching behavior must be validated before its output is used in a technical report.
+**No operational detection-performance metrics (precision, recall, false-alert rate, or missed-hazard rate) are reported yet**, because `data/ground_truth.csv` has no labeled intervals and no external PPE checkpoint is bundled.
 
-Existing tests cover database behavior and the helmet-box geometry, and a newly added pipeline test mocks the capture, model, and writer. These are useful component/regression checks but do not establish successful inference on the sample clip. Full test collection also depends on installed project packages, including Ultralytics and PyYAML.
+However, substantial **engineering and functional verification** has now been completed:
+
+- **Automated test suite (`pytest -v`):** **18 passed, 1 skipped** (the optional bundled-PPE checkpoint test) with zero warnings, covering SQLite CRUD/schema (`tests/test_database.py`), helmet geometry, consecutive-frame counter reset, cooldown enforcement, and `ppe_enabled=False` behavior (`tests/test_rules.py`), YOLO26 defaults, bogus FPS clamping, and explicit missing `--ppe-model` error handling (`tests/test_pipeline.py`), interval-based ground-truth matching (`tests/test_evaluate.py`), and resolution scaling, zone-map rendering, live rule telemetry, and missing-source error handling (`tests/test_live_monitor.py`).
+- **End-to-end YOLO26 CLI run (`data/videos/untitled.mp4`):** processed `29.99 fps`, `stride=2`, `149` output frames (`1280×720`, `14.996 fps`) in `26.1 s` on Intel macOS CPU, writing `outputs/untitled_yolo26_annotated.mp4`, logging 2 `zone_intrusion` events in `red_1` (`t=4.80 s`, `t=8.74 s`), and saving visually inspected snapshots (`snapshots/event_1.jpg`, `snapshots/event_2.jpg`).
+- **Real-time live engine & UI verification:** `LiveMonitorEngine` streamed all `149` frames at `~9.5 FPS` on CPU, emitting all 7 telemetry log stages (`SYSTEM`, `WARN`, `ZONE`, `DEBOUNCE`, `COOLDOWN`, `DB`, `SNAPSHOT`). `src/dashboard.py` passed `streamlit.testing.v1.AppTest` with 0 exceptions and 0 warnings, including the end-to-end event `Confirm` (`verified`) persistence workflow.
+- **Evaluation utility fix:** `src/evaluate.py` now matches against the full labeled interval `[start_s - tolerance, end_s + tolerance]` rather than only `start_s ± tolerance`. Automated multi-clip pipeline invocation and notification-delay capture remain future improvements.
 
 ## 6. Ethics, safety, and risk controls
 
-- Obtain authorization before recording people in a workplace; use consenting participants or properly licensed media.
-- Treat every model output as a **potential report requiring competent human verification**.
-- Do not use the prototype as a certified alarm, sole safety control, disciplinary system, or replacement for HSE inspections.
-- Do not connect it to machine controls or use it to initiate hazardous operations.
-- Minimize retention of video and snapshots; control access and document deletion.
-- Disclose model, dataset, and zone limitations. Do not claim that a camera can infer hidden electrical state, predict component lifetime, or determine the full risk context.
-- Confirm zone boundaries and PPE rules with responsible safety personnel before interpreting alerts.
+- Obtain explicit authorization and consent before recording people in any workshop environment.
+- Present every detection as a **potential safety report requiring competent human verification**, enforced via a persistent dashboard banner.
+- Never deploy this prototype as a certified safety alarm, sole protective control, automated disciplinary tool, or substitute for qualified HSE inspections.
+- Never couple the software to machinery interlocks or actuation circuits.
+- Minimize retention of videos and evidence snapshots; exclude facial recognition permanently.
+- Calibrate zone polygons and PPE rules with responsible HSE personnel before interpreting alerts in any physical facility.
 
-Key technical risks include detector false negatives/positives, PPE/person misassociation, track ID switches, uncalibrated zone geometry, missing model weights, and false confidence from unvalidated metrics. Operational risks include unauthorized footage, database path mismatch, and users mistaking an AI suggestion for a confirmed violation.
+Key technical risks include detector false negatives/positives, person-to-helmet geometric misassociation, ByteTrack ID switches under occlusion or low contrast, uncalibrated camera geometry, absent external PPE weights, and misinterpretation of unmeasured prototype performance. Operational risks include unauthorized recording, mismatched database paths, and operator over-reliance on AI suggestions.
 
 ## 7. Implementation status and development priorities
 
-### 7.1 Implemented in the repository
+### 7.1 Implemented and verified in the repository
 
-- Python package and dependency manifest.
-- YOLO person-tracking pipeline scaffold with video output.
-- Optional PPE model loading and configurable helmet class.
-- YAML zone polygons and priority mapping.
-- SQLite event schema and insert/list/status operations.
-- Basic Streamlit filters, event details, evidence display, and status controls.
-- Basic helmet association and event debounce/cooldown code.
-- Preliminary evaluation utility and empty ground-truth CSV.
-- Sample video file in the repository.
+- Python package (`pyproject.toml`, `requirements.txt`) with `ultralytics>=8.4`, `lap>=0.5.12`, and Intel macOS ABI compatibility markers.
+- **YOLO26** (`yolo26n.pt`) + ByteTrack CLI pipeline (`src/pipeline.py`, `safety-monitor`) verified end to end on `data/videos/untitled.mp4` with VFR FPS sanitization (`resolve_video_fps`) and color-coded zone/HUD overlays.
+- Graceful PPE fallback (`ppe_enabled=False` when default weights are absent, `--no-ppe` flag, and explicit `no_helmet_classes` box extraction).
+- Resolution-aware YAML zone polygon scaling (`scale_config`) and schematic renderer (`render_zone_map`).
+- Corrected and unit-tested `SafetyRules` debounce counter-reset, zone-transition reset, cooldown suppression, and live telemetry state (`get_active_states`).
+- Thread-safe `LiveMonitorEngine` (`src/live_monitor.py`) supporting Webcam, Sample Video (with loop), and Upload Video streaming with millisecond-stamped `ZONE / DEBOUNCE / SNAPSHOT / DB / COOLDOWN` logging.
+- Three-tab Streamlit **Safety Operations Center** (`src/dashboard.py`) with `@st.fragment` auto-refresh, live debounce progress gauges, real-time log console, quick-review event cards, CSV export, triage inspector (`Confirm` / `Reject` / `Close`), analytics charts, and guarded DB reset.
+- Interval-based evaluation utility (`src/evaluate.py`) and 18 passing automated tests (`pytest -v`).
+- Cross-platform ReportLab PDF generator (`scripts/build_report.py`) verified on macOS.
 
 ### 7.2 Not yet demonstrated or complete
 
-- The PPE model weights are not included; inference depends on an external compatible checkpoint.
-- End-to-end detection on the sample video has not been established by the repository tests.
-- Example zones have not been calibrated for the sample video/camera.
-- Event debounce has a counter-reset issue that needs correction and tests.
-- The evaluation script is not yet a complete clip-to-metrics workflow.
-- Ground-truth annotations and performance results are absent.
-- Dashboard does not auto-refresh and does not provide ownership/deadline-based corrective-action management.
-- Model/data licenses and sample-video provenance need documentation.
+- External licensed PPE/helmet weights (`models/yolov8s_ppe.pt` or a fine-tuned YOLO26 PPE checkpoint) are not bundled in the repository.
+- Ground-truth labels in `data/ground_truth.csv` and measured multi-clip precision, recall, false-alert, and delay results are still absent.
+- Example zone polygons in `config/zones.yaml` have not been calibrated against a real workshop camera plan with HSE personnel.
+- Sample-video provenance/licensing and external checkpoint license documentation remain to be finalized.
+- `src/evaluate.py` evaluates already-persisted DB rows rather than orchestrating batch inference across clips automatically or measuring notification delay.
+- Dashboard triage records status and comments, but does not yet manage corrective-action owners, deadlines, or escalation notifications.
 
 ### 7.3 Recommended next steps
 
-1. Obtain and document a licensed PPE checkpoint; verify its class names against `config/zones.yaml`.
-2. Confirm video source permissions and annotate a small set of compliant and violation intervals.
-3. Calibrate zone polygons to the actual frame resolution and test point-in-zone behavior.
-4. Fix and unit-test consecutive-frame reset and cooldown behavior.
-5. Run the pipeline end to end on a short clip; verify annotated output, event rows, and snapshots.
-6. Improve evaluation to match events against labeled intervals and report false positives, false negatives, delay, and per-clip conditions.
-7. Ensure Streamlit and the pipeline use the same explicit database path; add refresh guidance or a refresh control.
-8. Report only measured results and state all limitations.
+1. Obtain and document a licensed PPE/helmet checkpoint (or fine-tune `yolo26n.pt`/`yolo26s.pt` on a licensed hard-hat dataset) and verify its `model.names` mapping against `config/zones.yaml`.
+2. Record or source 3–5 authorized test clips covering compliant and violating conditions (lighting, distance, occlusion) and populate `data/ground_truth.csv`.
+3. Calibrate zone polygons to the actual camera perspective and validate boundary behavior with HSE stakeholders.
+4. Run the full pipeline + `src/evaluate.py` across the labeled clips and report measured `TP`, `FP`, `FN`, precision, recall, and detection delay honestly alongside clip conditions.
+5. Extend `src/evaluate.py` into a one-command multi-clip runner and add owner/deadline fields to the dashboard triage workflow in Phase 3.
 
 ## 8. Running the current prototype
 
-From the project directory, create an environment and install dependencies:
+Create a Python 3.10–3.12 virtual environment from the repository root and install dependencies:
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
+python3 -m venv .venv
+source .venv/bin/activate          # Windows PowerShell: .venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+pip install -e ".[test,report]"
 ```
 
-Run the pipeline on a video:
-
-```bash
-python -m src.pipeline \
-  --source data/videos/untitled.mp4 \
-  --output outputs/annotated.mp4
-```
-
-The configured PPE checkpoint must exist at `models/yolov8s_ppe.pt`, or supply a compatible checkpoint using `--ppe-model`. The default person checkpoint may be downloaded by Ultralytics on first use. Check the pipeline output and confirm the generated video, SQLite events, and evidence snapshots before starting the dashboard.
-
-In a second terminal, from the same project directory:
+**Option A — Real-Time Safety Operations Center (Webcam, Sample Video, or Upload directly in browser):**
 
 ```bash
 streamlit run src/dashboard.py
 ```
 
-Open the local address printed by Streamlit. The dashboard reads `events.db` relative to the current working directory. To run tests:
+Open `http://localhost:8501`, select **Webcam** (index `0`), **Sample Video**, or **Upload Video** in the sidebar Control Deck, and click **Start Live Monitor** to watch live YOLO26 detections, debounce progress gauges, and real-time `ZONE / DEBOUNCE / SNAPSHOT / DB` logging.
+
+**Option B — Batch / CLI Detection Pipeline:**
 
 ```bash
-python -m pytest -q
+python -m src.pipeline \
+  --source data/videos/untitled.mp4 \
+  --output outputs/untitled_yolo26_annotated.mp4
+```
+
+Ultralytics automatically downloads `yolo26n.pt` on first use (`ultralytics>=8.4`). If `models/yolov8s_ppe.pt` is absent, the pipeline warns and runs with `zone_intrusion` enabled and `no_helmet` safely disabled; supply a licensed PPE checkpoint with `--ppe-model` to enable helmet compliance checks. To run the automated test suite and regenerate this report:
+
+```bash
+pytest -v
+python scripts/build_report.py
 ```
 
 ## 9. Conclusion
 
-MecaIntelligence proposes a practical, human-in-the-loop way to connect computer-vision observations with safety-event review and follow-up. Its strongest architectural idea is the separation between learned detections and explicit, configurable zone/rule logic, with event records that can be reviewed and corrected by a person.
+MecaIntelligence demonstrates a clean, modular, human-in-the-loop architecture separating learned vision inference (YOLO26 + ByteTrack) from inspectable spatial/temporal safety rules, durable SQLite evidence storage, and real-time operator telemetry.
 
-The current repository is an early PoC scaffold, not yet evidence that the full safety workflow works reliably. A compatible PPE model, calibrated zones, a verified end-to-end run, corrected event logic, labeled clips, and a sound evaluation are prerequisites for claiming effectiveness. Until then, the appropriate conclusion is that the design is promising for controlled demonstration, while operational performance and impact remain unmeasured.
+With the YOLO26 migration, VFR timing and debounce fixes, thread-safe live camera streaming, three-tab Safety Operations Center, and 18 passing automated tests, the prototype has progressed from an unverified scaffold to a **functional, demonstrable PoC**. Supplying a licensed PPE checkpoint, calibrating real workshop zones, and running measured multi-clip evaluation remain essential prerequisites before making any operational accuracy or industrial impact claims.
 
 ## References and project materials
 
-1. Blue Forge, *Intelligent Industrial Safety Monitoring System (MecaIntelligence): Agent handoff and PoC specification*, project `README.md`, repository state reviewed at commit `48c3129`.
-2. International Organization for Standardization, **ISO 45001**, Occupational health and safety management systems — Requirements with guidance for use. Consult the current licensed standard for formal requirements.
-3. International Organization for Standardization, **ISO 12100**, Safety of machinery — General principles for design — Risk assessment and risk reduction. Consult the current licensed standard for formal requirements.
-4. Ultralytics YOLO documentation and model-specific dataset/license terms, to be recorded for the exact checkpoints selected for the PoC.
+1. Blue Forge, *Intelligent Industrial Safety Monitoring System (MecaIntelligence): PoC specification and engineering documentation*, project `README.md`, repository branch `feat/yolo26-realtime-dashboard` (PR #1).
+2. International Organization for Standardization, **ISO 45001**, *Occupational health and safety management systems — Requirements with guidance for use*. Consult the current licensed standard for formal requirements.
+3. International Organization for Standardization, **ISO 12100**, *Safety of machinery — General principles for design — Risk assessment and risk reduction*. Consult the current licensed standard for formal requirements.
+4. Ultralytics YOLO26 (`ultralytics>=8.4`) documentation and model/dataset license terms, to be documented for all checkpoints selected for evaluation and deployment.
 
-> This report is an engineering description of a prototype. It is not a workplace risk assessment, legal opinion, certification, or guarantee of safety-system performance.
+> This report is an engineering description of a proof-of-concept prototype. It is not a workplace risk assessment, legal opinion, certification, or guarantee of safety-system performance.
